@@ -132,6 +132,14 @@ found:
     return 0;
   }
 
+  // Allocate a usyscall page.               ← 新增
+  if((p->usyscall = (struct usyscall *)kalloc()) == 0){
+    freeproc(p);
+    release(&p->lock);
+    return 0;
+  }
+  p->usyscall->pid = p->pid;                // ← 新增
+
   // An empty user page table.
   p->pagetable = proc_pagetable(p);
   if(p->pagetable == 0){
@@ -158,6 +166,9 @@ freeproc(struct proc *p)
   if(p->trapframe)
     kfree((void*)p->trapframe);
   p->trapframe = 0;
+  if(p->usyscall)                            // ← 新增
+    kfree((void*)p->usyscall);                // ← 新增
+  p->usyscall = 0;                           // ← 新增
   if(p->pagetable)
     proc_freepagetable(p->pagetable, p->sz);
   p->pagetable = 0;
@@ -201,6 +212,15 @@ proc_pagetable(struct proc *p)
     uvmfree(pagetable, 0);
     return 0;
   }
+  
+  // map the usyscall page just below the trapframe page.    ← 新增
+  if(mappages(pagetable, USYSCALL, PGSIZE,
+              (uint64)(p->usyscall), PTE_R | PTE_U) < 0){
+    uvmunmap(pagetable, TRAMPOLINE, 1, 0);
+    uvmunmap(pagetable, TRAPFRAME, 1, 0);
+    uvmfree(pagetable, 0);
+    return 0;
+  }
 
   return pagetable;
 }
@@ -212,6 +232,7 @@ proc_freepagetable(pagetable_t pagetable, uint64 sz)
 {
   uvmunmap(pagetable, TRAMPOLINE, 1, 0);
   uvmunmap(pagetable, TRAPFRAME, 1, 0);
+  uvmunmap(pagetable, USYSCALL, 1, 0);
   uvmfree(pagetable, sz);
 }
 
@@ -692,4 +713,41 @@ procdump(void)
     printf("%d %s %s", p->pid, state, p->name);
     printf("\n");
   }
+}
+
+uint64
+sys_pgaccess(void)
+{
+    uint64 base;
+    int len;
+    uint64 mask_addr;
+
+    // ① 取出三个参数
+    argaddr(0, &base);
+    argint(1, &len);
+    argaddr(2, &mask_addr);
+
+    // ② 准备存放结果的 bitmask
+    uint64 abits = 0;
+
+    struct proc *p = myproc();
+
+    // ③ 逐页检查
+    for (int i = 0; i < len; i++) {
+        uint64 va = base + (uint64)i * PGSIZE;   // 第 i 个页的虚拟地址
+        if (va >= MAXVA) 
+            continue; // 或者 return -1;
+            
+        pte_t *pte = walk(p->pagetable, va, 0);
+        if (pte != 0 && (*pte & PTE_V) && (*pte & PTE_A)) {
+            abits |= (1L << i);
+            *pte &= ~PTE_A;
+        }
+    }
+
+    // ④ 把结果写回用户
+    if (copyout(p->pagetable, mask_addr, (char *)&abits, sizeof(abits)) < 0)
+        return -1;
+
+    return 0;
 }

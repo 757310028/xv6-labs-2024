@@ -43,8 +43,13 @@ sys_sbrk(void)
 
   argint(0, &n);
   addr = myproc()->sz;
-  if(growproc(n) < 0)
-    return -1;
+
+  if(n < 0) {
+    if(growproc(n) < 0)
+      return -1;
+  } else {
+    myproc()->sz += n;   // 只更新 p->sz，不分配任何物理页
+  }
   return addr;
 }
 
@@ -53,6 +58,7 @@ sys_sleep(void)
 {
   int n;
   uint ticks0;
+
 
 
   argint(0, &n);

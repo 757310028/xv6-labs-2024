@@ -67,6 +67,11 @@ usertrap(void)
     syscall();
   } else if((which_dev = devintr()) != 0){
     // ok
+  } else if(r_scause() == 13 || r_scause() == 15){
+    // page fault：13 = Load page fault，15 = Store/AMO page fault
+    // r_stval() 返回触发缺页的虚拟地址
+    if(vmfault(p->pagetable, r_stval(), r_scause() == 13) == 0)
+      setkilled(p);
   } else {
     printf("usertrap(): unexpected scause 0x%lx pid=%d\n", r_scause(), p->pid);
     printf("            sepc=0x%lx stval=0x%lx\n", r_sepc(), r_stval());

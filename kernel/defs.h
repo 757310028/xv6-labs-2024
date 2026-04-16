@@ -29,6 +29,7 @@ void            consputc(int);
 // exec.c
 int             exec(char*, char**);
 
+
 // file.c
 struct file*    filealloc(void);
 void            fileclose(struct file*);
@@ -67,6 +68,8 @@ void            ramdiskrw(struct buf*);
 void*           kalloc(void);
 void            kfree(void *);
 void            kinit(void);
+void *          superalloc(void);       // 分配一个 2MB 超级页物理块
+void            superfree(void*);       // 释放一个 2MB 超级页物理块
 
 // log.c
 void            initlog(int, struct superblock*);
@@ -187,6 +190,11 @@ void            vmprint(pagetable_t);
 #ifdef LAB_PGTBL
 pte_t*          pgpte(pagetable_t, uint64);
 #endif
+void            vmprint(pagetable_t pagetable);
+pte_t *         walk(pagetable_t, uint64, int);
+pte_t *         walk_l1(pagetable_t, uint64, int);                  // 走到 L1 层并返回 PTE 指针
+int             mapsuperpage(pagetable_t, uint64, uint64);          // 在 L1 层建立超级页映射
+uint64          vmfault(pagetable_t pagetable, uint64 va, int user);
 
 // plic.c
 void            plicinit(void);
