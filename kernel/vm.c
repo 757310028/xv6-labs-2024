@@ -315,26 +315,57 @@ uvmcopy(pagetable_t old, pagetable_t new, uint64 sz)
   pte_t *pte;
   uint64 pa, i;
   uint flags;
-  char *mem;
+  // 注意：相比原版，这里删除了 `char *mem` 变量，因为我们不再需要 kalloc 新页。
 
+  // 遍历父进程当前地址空间（大小为 sz）的每一页
   for(i = 0; i < sz; i += PGSIZE){
+    // 沿着父页表 old 找到虚拟地址 i 对应的 PTE。0 表示未分配（正常情况不应发生）。
     if((pte = walk(old, i, 0)) == 0)
       panic("uvmcopy: pte should exist");
+    // 检查父 PTE 的有效位。即使 walk 找到了 PTE 指针，它也可能是无效的（PTE_V=0）。
     if((*pte & PTE_V) == 0)
       panic("uvmcopy: page not present");
+    
+    // 提取出这一页对应的物理地址 pa
     pa = PTE2PA(*pte);
+
+    // 【COW 核心逻辑：区分只读页和可写页】
+    // 只有原本可写的页（比如数据段、堆、栈）才需要触发 COW 机制。
+    if(*pte & PTE_W){
+      // 清除父进程 PTE 的写权限位
+      *pte &= ~PTE_W;
+      // 置上我们自定义的 COW 标记位（在 RSW 位中）。
+      // 【非常关键】这一步同时修改了父进程自己的 PTE！
+      // 这样父进程随后如果写这一页，也会触发缺页陷入内核。
+      *pte |= PTE_COW;
+    }
+    // 对于原本只读的页（比如代码段 .text），PTE_W 本来就是 0，
+    // 不进上面的 if 分支，自然也不会被加上 PTE_COW 标记。
+    // 如果谁 bug 了去写只读页，因为 PTE_COW=0，usertrap 会直接 kill 它。
+
+    // 从修改后的父 PTE 中提取出标志位集合 flags。
+    // 如果是可写页，此时 flags 里已经是 "去掉 W、加上 COW" 的新状态了。
     flags = PTE_FLAGS(*pte);
-    if((mem = kalloc()) == 0)
-      goto err;
-    memmove(mem, (char*)pa, PGSIZE);
-    if(mappages(new, i, PGSIZE, (uint64)mem, flags) != 0){
-      kfree(mem);
+
+    // 【实现共享】子页表直接映射到父进程的物理页 pa，不再调用 kalloc 分配新内存！
+    if(mappages(new, i, PGSIZE, pa, flags) != 0){
+      // 如果映射失败（比如子页表内存不足），跳转到错误处理。
       goto err;
     }
+
+    // 【维护引用计数】因为子页表现在也指向了 pa，所以该物理页的引用者多了一个。
+    // 【顺序关键】kaddref 必须放在 mappages 成功之后！
+    // 如果先加引用再 mappages 失败，goto err 走 uvmunmap 减引用，计数就能配平；
+    // 如果先加引用再失败，这里又没减，这个 pa 的计数就永久泄漏（多出了 1）。
+    kaddref((void*)pa);
   }
   return 0;
 
  err:
+  // 【错误回滚】如果中间某一步 mappages 失败，把之前已经成功映射的子进程页面全部撤销。
+  // 第 4 个参数 do_free=1 意味着：对每一页调用 kfree。
+  // 而我们改过的 kfree 会把引用计数减 1。
+  // 这样一来，前面成功的每一轮 "kaddref(+1)" 都会被这里的 "kfree(-1)" 精准抵消。
   uvmunmap(new, 0, i / PGSIZE, 1);
   return -1;
 }
@@ -352,6 +383,49 @@ uvmclear(pagetable_t pagetable, uint64 va)
   *pte &= ~PTE_U;
 }
 
+// 处理一个 COW 写入：
+// 如果 pagetable[va] 这一页还被多方引用，分配新页、复制、改映射；
+// 如果这一页实际上只剩当前进程一个引用者了，直接去掉 COW 标记、置回 PTE_W。
+// 返回 0 成功，-1 失败。
+int
+cow_copy(pagetable_t pagetable, uint64 va)
+{
+  pte_t *pte;
+  uint64 pa;
+  uint flags;
+  char *mem;
+
+  if(va >= MAXVA)
+    return -1;
+
+  pte = walk(pagetable, va, 0);
+  if(pte == 0 || (*pte & PTE_V) == 0 || (*pte & PTE_U) == 0)
+    return -1;
+  if((*pte & PTE_COW) == 0)
+    return -1; // 不是 COW 页，调用方用错了
+
+  pa = PTE2PA(*pte);
+  flags = PTE_FLAGS(*pte);
+
+  // 目标新 flags：不再是 COW，恢复可写。
+  flags = (flags & ~PTE_COW) | PTE_W;
+
+  if(kgetref((void*)pa) == 1){
+    // 本页只剩当前进程一个引用者，直接改标志就够了。
+    *pte = PA2PTE(pa) | flags;
+  } else {
+    // 还有别的引用者，必须分配新页复制过去。
+    if((mem = kalloc()) == 0)
+      return -1;
+    memmove(mem, (char*)pa, PGSIZE);
+    *pte = PA2PTE(mem) | flags;
+    kfree((void*)pa); // 旧页引用计数 -1
+  }
+
+  sfence_vma();
+  return 0;
+}
+
 // Copy from kernel to user.
 // Copy len bytes from src to virtual address dstva in a given page table.
 // Return 0 on success, -1 on error.
@@ -361,20 +435,44 @@ copyout(pagetable_t pagetable, uint64 dstva, char *src, uint64 len)
   uint64 n, va0, pa0;
   pte_t *pte;
 
+  // 循环拷贝，每次处理一页（或一页内的剩余部分）
   while(len > 0){
+    // 目标虚拟地址向下对齐到页边界，得到当前页的起始地址
     va0 = PGROUNDDOWN(dstva);
     if(va0 >= MAXVA)
-      return -1;
+      return -1;                    // 地址超出最大虚拟地址范围
+
+    // 在页表中查找该虚拟地址对应的 PTE
     pte = walk(pagetable, va0, 0);
-    if(pte == 0 || (*pte & PTE_V) == 0 || (*pte & PTE_U) == 0 ||
-       (*pte & PTE_W) == 0)
+    // 有效性检查：PTE 必须存在、有效(V=1)、且用户态可访问(U=1)
+    if(pte == 0 || (*pte & PTE_V) == 0 || (*pte & PTE_U) == 0)
       return -1;
+
+    // ----- COW 处理：若页不可写，尝试分裂 -----
+    if((*pte & PTE_W) == 0){
+      // 不可写且不是 COW 页 → 真正的只读页，拒绝写入
+      if((*pte & PTE_COW) == 0)
+        return -1;
+      // 是 COW 页：调用 cow_copy 进行分裂（分配新页、复制内容、更新 PTE）
+      if(cow_copy(pagetable, va0) < 0)
+        return -1;
+      // 分裂后 PTE 已改变，重新 walk 获取最新的 PTE（此时应具有 PTE_W）
+      pte = walk(pagetable, va0, 0);
+      if(pte == 0)
+        return -1;
+    }
+
+    // 获取物理地址
     pa0 = PTE2PA(*pte);
+    // 计算当前页内可拷贝的字节数（从 dstva 到页末尾）
     n = PGSIZE - (dstva - va0);
     if(n > len)
-      n = len;
+      n = len;                      // 不超过剩余待拷贝长度
+
+    // 将内核数据 src 拷贝到用户物理内存中
     memmove((void *)(pa0 + (dstva - va0)), src, n);
 
+    // 更新剩余长度、源指针、目标虚拟地址，继续循环
     len -= n;
     src += n;
     dstva = va0 + PGSIZE;

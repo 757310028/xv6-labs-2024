@@ -33,6 +33,10 @@ trapinithart(void)
 // handle an interrupt, exception, or system call from user space.
 // called from trampoline.S
 //
+//
+// handle an interrupt, exception, or system call from user space.
+// called from trampoline.S
+//
 void
 usertrap(void)
 {
@@ -52,7 +56,6 @@ usertrap(void)
   
   if(r_scause() == 8){
     // system call
-
     if(killed(p))
       exit(-1);
 
@@ -67,6 +70,22 @@ usertrap(void)
     syscall();
   } else if((which_dev = devintr()) != 0){
     // ok
+  } else if(r_scause() == 15){
+    // 写缺页：可能是 COW，也可能是真正的只读违规。
+    uint64 va = r_stval();
+    pte_t *pte;
+    if(va >= p->sz
+       || (pte = walk(p->pagetable, va, 0)) == 0
+       || (*pte & PTE_V) == 0
+       || (*pte & PTE_U) == 0
+       || (*pte & PTE_COW) == 0){
+      // 不是 COW 场景，视作真正的访问违规。
+      setkilled(p);
+    } else if(cow_copy(p->pagetable, va) < 0){
+      // 是 COW，但 kalloc 失败等原因导致分裂失败。
+      setkilled(p);
+    }
+    // cow_copy 成功，什么都不用再做，usertrapret 会让 CPU 重试写指令。
   } else {
     printf("usertrap(): unexpected scause 0x%lx pid=%d\n", r_scause(), p->pid);
     printf("            sepc=0x%lx stval=0x%lx\n", r_sepc(), r_stval());
