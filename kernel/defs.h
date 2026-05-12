@@ -235,5 +235,6 @@ int             e1000_transmit(char *, int);
 // net.c
 void            netinit(void);
 void            net_rx(char *buf, int len);
-
+void sockrecvudp(char *buf, int payload_off, int payload_len,
+                 uint32 sip, uint16 sport, uint16 dport);
 #endif
